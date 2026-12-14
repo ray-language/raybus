@@ -84,9 +84,7 @@ pub fn start(data: string, session_ms: int) -> Result<Channel<Msg>, string> {
     let path = "${data}/offsets.log";
     let committed: Map<string, int> = Map.new();
     if (fs.exists(path)) {
-        for line in fs.read_file(path)?.split(
-            "\n"
-        ) {
+        for line in fs.read_file(path)?.split("\n") {
             let f = line.split("\t");
             // A line cut short by a crash has fewer fields or no number: skip it.
             if (f.len() == 4) {

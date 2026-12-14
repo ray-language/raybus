@@ -1,0 +1,87 @@
+// raybus over MCP: a real raybus with keyed records and a group that committed part of them,
+// read through the MCP provider as a client would (JSON-RPC lines in, lines out).
+
+import std/fs;
+import std/json;
+import std/net;
+import mcp/serve;
+import client;
+import config;
+import mcpserver;
+import server;
+
+fn rpc(id: int, method: string, params: string) -> string {
+    `{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`
+}
+
+fn call(p: serve.Provider, tool: string, args: string) -> (string, bool) {
+    let line = serve.handle(p, rpc(1, "tools/call", `{"name":"${tool}","arguments":${args}}`))
+        .unwrap();
+    let r = json.member(json.parse(line).unwrap(), "result").unwrap();
+    let content = json.get_array(r, "content").unwrap();
+    (json.get_string(content[0], "text").unwrap(), json.get_bool(r, "isError").unwrap_or(false))
+}
+
+@test
+fn an_agent_reads_topics_records_and_lag() {
+    let data = fs.make_temp_dir("raybus-mcp").unwrap();
+    let cfg = config.parse("[server]\nlisten = \"127.0.0.1:0\"\ndata = \"${data}\"\n").unwrap();
+    let r = server.start(cfg, net.tcp_listen("127.0.0.1", 0).unwrap()).unwrap();
+    let c = client.Conn { api: "http://127.0.0.1:${r.port}", token: "" };
+    client.create_topic(c, "orders", 1, false).unwrap();
+    client.produce(c, "orders", [("alice", "paid 10"), ("bob", "paid 20"), ("alice", "refund 5")])
+        .unwrap();
+    // A group that read and committed only the first record.
+    let joined = client.call(c, "POST", "/v1/groups/billing/join", json.parse(`{"member":"m1","topics":["orders"]}`).unwrap())
+        .unwrap();
+    let generation = json.get_int(joined, "generation").unwrap();
+    client.call(c, "POST", "/v1/groups/billing/commit", json.parse(`{"member":"m1","generation":${generation},"offsets":[{"topic":"orders","partition":0,"offset":1}]}`)
+        .unwrap())
+        .unwrap();
+
+    let p = mcpserver.build(c);
+    let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
+    for name in ["list_topics", "read_records", "describe_group", "produce"] {
+        assert(list.contains(`"name":"${name}"`));
+    }
+
+    let (topics, _) = call(p, "list_topics", "{}");
+    assert(topics.starts_with("orders: 1 partition(s)\n  0: offsets 0..3 (3 kept)"));
+
+    let (recs, failed) = call(p, "read_records", `{"topic":"orders","partition":0,"limit":2}`);
+    assert(!failed);
+    assert_eq(
+        recs,
+        "2 record(s) of orders/0:\n@0 alice\tpaid 10\n@1 bob\tpaid 20\nnext offset to read: 2"
+    );
+    let (tail, _) = call(p, "read_records", `{"topic":"orders","partition":0,"from":2}`);
+    assert(tail.contains("@2 alice\trefund 5"));
+    let (end, _) = call(p, "read_records", `{"topic":"orders","partition":0,"from":"latest"}`);
+    assert_eq(end, "No records in orders/0 from latest; the next offset is 3.");
+    let (bad, bad_failed) = call(
+        p,
+        "read_records",
+        `{"topic":"orders","partition":0,"from":"yesterday"}`
+    );
+    assert(bad_failed);
+    assert(bad.contains("earliest, latest or an offset"));
+
+    let (group, _) = call(p, "describe_group", `{"group":"billing"}`);
+    assert(group.contains("1 member(s):\n  m1: orders/0, last seen"));
+    assert(group.contains("  orders/0: 1 of 3, lag 2\ntotal lag 2"));
+    let (none, none_failed) = call(p, "describe_group", `{"group":"nobody"}`);
+    assert(none_failed);
+    assert(none.contains("no group nobody"));
+
+    let (put, _) = call(
+        p,
+        "produce",
+        `{"topic":"orders","records":[{"key":"carol","value":"paid 7"}]}`
+    );
+    assert_eq(put, "1 record(s) appended: orders/0@3");
+    // Reading through MCP committed nothing: the lag grew with the new record.
+    let (after, _) = call(p, "describe_group", `{"group":"billing"}`);
+    assert(after.contains("orders/0: 1 of 4, lag 3"));
+    server.stop(r);
+    fs.remove_all(data);
+}

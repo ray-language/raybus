@@ -6,6 +6,8 @@ import std/time;
 import net/webserver;
 import client;
 import config;
+import mcpserver;
+import mcp/serve;
 import server;
 
 const VERSION: string = "0.1.0";
@@ -21,6 +23,7 @@ fn usage() -> string {
   raybus tail TOPIC [--partition P] [--from earliest|latest|N]   follow one partition, no group
   raybus topics | group G
   raybus bench TOPIC [-n RECORDS] [-c CLIENTS] [-b RECORDS_PER_REQUEST] [--size BYTES]
+  raybus mcp [--api URL]                          MCP over stdio: topics, records and group lag for an agent
   --api URL (RAYBUS_API, default http://127.0.0.1:9500), --token T (RAYBUS_TOKEN)
 `
 }
@@ -169,8 +172,7 @@ fn tail(argv: [string]) -> Result<int, string> {
 
 fn topics_cmd(argv: [string]) -> Result<int, string> {
     let j = client.call(conn(argv), "GET", "/v1/topics", json.Json.JNull)?;
-    for t in json.get_array(j, "topics")
-        .unwrap_or([]) {
+    for t in json.get_array(j, "topics").unwrap_or([]) {
         let parts = json.get_array(t, "partitions").unwrap_or([]);
         var total = 0;
         for p in parts {
@@ -283,6 +285,7 @@ fn main() -> int {
         "topics" => topics_cmd(argv),
         "group" => group_cmd(argv),
         "bench" => bench(argv),
+        "mcp" => Result.Ok(serve.stdio(mcpserver.build(conn(argv)))),
         "--version" => {
             print(VERSION);
             Result.Ok(0)
