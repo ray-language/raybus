@@ -30,6 +30,22 @@ raybus topics | group G
 raybus bench TOPIC [-n RECORDS] [-c CLIENTS] [-b RECORDS_PER_REQUEST] [--size BYTES]
 ```
 
+## MCP
+
+`raybus mcp [--api URL] [--token T]` es un servidor [MCP](https://modelcontextprotocol.io) por
+stdio sobre el API de un raybus en marcha, para un asistente o un agente:
+
+| Herramienta | Qué hace |
+|---|---|
+| `list_topics` (lectura) | cada topic con sus particiones: offsets, bytes, segmentos |
+| `read_records` (lectura) | registros de una partición desde `earliest`, `latest` o un offset; no confirma nada |
+| `describe_group` (lectura) | los miembros de un grupo, sus particiones, lo confirmado y el lag por partición |
+| `produce` | añade registros a un topic. Un log no se deshace: no se declara inofensiva, y un agente pregunta antes |
+
+```sh
+claude mcp add raybus -- /ruta/a/raybus mcp --api http://127.0.0.1:9500
+```
+
 ## Estado
 
 | Qué | Estado |
@@ -47,7 +63,7 @@ raybus bench TOPIC [-n RECORDS] [-c CLIENTS] [-b RECORDS_PER_REQUEST] [--size BY
 | Valores binarios (`value_b64`) | ✅ |
 | Réplicas, transacciones, exactamente una vez | ➖ v2 |
 
-Pruebas: 6 tests (`make test`, `make test-native`), en VM y nativo. Y dos comprobaciones contra el
+Pruebas: 7 tests (`make test`, `make test-native`), en VM y nativo, uno de ellos las herramientas MCP sobre un raybus de verdad. Y dos comprobaciones contra el
 binario:
 
 - **`make crash`**: un productor en Python, de fuera, anota cada registro que raybus confirmó.
@@ -69,6 +85,7 @@ src/main.ray       la línea de órdenes
 src/config.ray     raybus.toml
 src/server.ray     todo junto, con el bloqueo del directorio
 src/api.ray        el API (JSON)
+src/mcpserver.ray  el servidor MCP (`mcp/serve`) sobre el API
 src/topics.ray     los topics: su configuración y una fibra por partición
 src/partition.ray  una partición: segmentos, commit agrupado, índice, esperas, retención, compactación
 src/codec.ray      un registro en disco (longitud, CRC-32, offset, hora, clave, valor)

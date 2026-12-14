@@ -1,0 +1,203 @@
+//! raybus over MCP (`raybus mcp`): an assistant or an agent looks at a running raybus through
+//! its API: the topics and how far each partition goes, the records of a partition, and how far
+//! behind a consumer group is. Reading never commits anything. `produce` writes, and what it
+//! appends to a log cannot be taken back, so it says nothing about being harmless (an agent
+//! asks before it runs).
+
+import std/json;
+import std/url;
+import mcp/serve;
+import client;
+from std/json import Json;
+from mcp/serve import Provider;
+
+pub const VERSION: string = "0.1.0";
+
+const INSTRUCTIONS: string = `raybus keeps topics as partitioned logs with offsets; consumer groups commit how far they have read. list_topics shows each partition's earliest and next offset; describe_group shows a group's members and its lag (next offset minus committed) per partition, which is where a stuck or slow consumer shows; read_records reads a partition from an offset without committing anything.`;
+
+const READ_SCHEMA: string = `{"type":"object","properties":{
+"topic":{"type":"string"},
+"partition":{"type":"integer","minimum":0},
+"from":{"type":"string","description":"earliest, latest, or an offset. Default earliest"},
+"limit":{"type":"integer","minimum":1,"maximum":500,"description":"At most N records, default 50"}},
+"required":["topic","partition"]}`;
+
+const GROUP_SCHEMA: string = `{"type":"object","properties":{"group":{"type":"string"}},"required":["group"]}`;
+
+const PRODUCE_SCHEMA: string = `{"type":"object","properties":{
+"topic":{"type":"string"},
+"records":{"type":"array","items":{"type":"object","properties":{
+"key":{"type":"string","description":"Picks the partition; records with the same key keep their order"},
+"value":{"type":"string"}},"required":["value"]}}},
+"required":["topic","records"]}`;
+
+fn text(args: Json, key: string) -> string {
+    json.get_string(args, key).unwrap_or("")
+}
+
+/// next offset per "topic/partition".
+fn heads(c: client.Conn) -> Result<Map<string, int>, string> {
+    let j = client.call(c, "GET", "/v1/topics", Json.JNull)?;
+    let out: Map<string, int> = Map.new();
+    for t in json.get_array(j, "topics").unwrap_or([]) {
+        let name = json.get_string(t, "topic").unwrap_or("");
+        for p in json.get_array(t, "partitions").unwrap_or([]) {
+            out.insert(
+                "${name}/${json.get_int(p, "partition").unwrap_or(0)}",
+                json.get_int(p, "next").unwrap_or(0)
+            );
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn list_topics(c: client.Conn) -> Result<string, string> {
+    let j = client.call(c, "GET", "/v1/topics", Json.JNull)?;
+    let topics = json.get_array(j, "topics").unwrap_or([]);
+    if (topics.len() == 0) {
+        return Result.Ok("No topics.");
+    }
+    var out: [string] = [];
+    for t in topics {
+        let compact = if (json.get_bool(t, "compact").unwrap_or(false)) {
+            ", compacted"
+        } else {
+            ""
+        };
+        let parts = json.get_array(t, "partitions").unwrap_or([]);
+        out.push(
+            "${json.get_string(t, "topic").unwrap_or("?")}: ${parts.len()} partition(s)${compact}"
+        );
+        for p in parts {
+            let earliest = json.get_int(p, "earliest").unwrap_or(0);
+            let next = json.get_int(p, "next").unwrap_or(0);
+            out.push(
+                "  ${json.get_int(p, "partition").unwrap_or(0)}: offsets ${earliest}..${next} (${next - earliest} kept), ${json.get_int(p, "bytes").unwrap_or(0)} bytes in ${json.get_int(p, "segments").unwrap_or(0)} segment(s)"
+            );
+        }
+    }
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn read_records(c: client.Conn, args: Json) -> Result<string, string> {
+    let topic = text(args, "topic");
+    if (topic == "") {
+        return Result.Err("'topic' is required");
+    }
+    let p = json.get_int(args, "partition").ok_or("'partition' is required (an integer)")?;
+    var from = text(args, "from");
+    if (from == "") {
+        from = match (json.get_int(args, "from")) {
+            Option.Some(n) => to_string(n),
+            Option.None => "earliest",
+        };
+    }
+    if (from != "earliest" && from != "latest" && parse_int(from).is_none()) {
+        return Result.Err("'from' is earliest, latest or an offset");
+    }
+    let limit = json.get_int(args, "limit").unwrap_or(50);
+    let (recs, next) = client.fetch(c, topic, p, url.url_encode(from), "0s")?;
+    if (recs.len() == 0) {
+        return Result.Ok("No records in ${topic}/${p} from ${from}; the next offset is ${next}.");
+    }
+    let shown = if (recs.len() > limit) { recs.slice(0, limit) } else { recs };
+    var out: [string] = ["${shown.len()} record(s) of ${topic}/${p}:"];
+    for r in shown {
+        let key = if (r.key == "") { "-" } else { r.key };
+        out.push("@${r.offset} ${key}\t${r.value}");
+    }
+    let after = if (recs.len() > limit) { shown[shown.len() - 1].offset + 1 } else { next };
+    out.push("next offset to read: ${after}");
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn describe_group(c: client.Conn, args: Json) -> Result<string, string> {
+    let g = text(args, "group");
+    if (g == "") {
+        return Result.Err("'group' is required");
+    }
+    let j = client.call(c, "GET", "/v1/groups/${url.url_encode(g)}", Json.JNull)?;
+    let next = heads(c)?;
+    var out: [string] = ["group ${g}, generation ${json.get_int(j, "generation").unwrap_or(0)}"];
+    let members = json.get_array(j, "members").unwrap_or([]);
+    out.push("${members.len()} member(s):");
+    for m in members {
+        let parts = json.get_array(m, "partitions")
+            .unwrap_or([])
+            .map(fn(x: Json) -> string { json.as_string(x).unwrap_or("") });
+        out.push(
+            "  ${json.get_string(m, "member").unwrap_or("?")}: ${if (parts.len() == 0) { "no partitions" } else { join(parts, ", ") }}, last seen ${json.get_int(m, "idle_ms").unwrap_or(0)} ms ago"
+        );
+    }
+    let committed = json.get_array(j, "committed").unwrap_or([]);
+    if (committed.len() == 0) {
+        out.push("nothing committed yet");
+    } else {
+        out.push("committed (lag = next offset - committed):");
+        var total = 0;
+        for x in committed {
+            let tp = "${json.get_string(x, "topic").unwrap_or("?")}/${json.get_int(x, "partition").unwrap_or(0)}";
+            let at = json.get_int(x, "offset").unwrap_or(0);
+            let head = next.get_or(tp, at);
+            let lag = if (head > at) { head - at } else { 0 };
+            total = total + lag;
+            out.push("  ${tp}: ${at} of ${head}, lag ${lag}");
+        }
+        out.push("total lag ${total}");
+    }
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn produce(c: client.Conn, args: Json) -> Result<string, string> {
+    let topic = text(args, "topic");
+    if (topic == "") {
+        return Result.Err("'topic' is required");
+    }
+    let items = json.get_array(args, "records").unwrap_or([]);
+    if (items.len() == 0) {
+        return Result.Err("'records' must have at least one {key?, value}");
+    }
+    let recs = items.map(fn(r: Json) -> (string, string) {
+        (json.get_string(r, "key").unwrap_or(""), json.get_string(r, "value").unwrap_or(""))
+    });
+    let at = client.produce(c, topic, recs)?;
+    let where = at.map(fn(po: (int, int)) -> string {
+        let (p, o) = po;
+        "${topic}/${p}@${o}"
+    });
+    Result.Ok("${at.len()} record(s) appended: ${join(where, ", ")}")
+}
+
+pub fn build(c: client.Conn) -> Provider {
+    var p = serve.provider("raybus", VERSION);
+    p.instructions = INSTRUCTIONS;
+    serve.read_only_tool(
+        p,
+        "list_topics",
+        "Every topic with its partitions: earliest and next offset, bytes and segments.",
+        "",
+        fn(args: Json) -> Result<string, string> { list_topics(c) }
+    );
+    serve.read_only_tool(
+        p,
+        "read_records",
+        "Records of one partition from an offset (earliest, latest or N), without committing anything: offset, key and value per line.",
+        READ_SCHEMA,
+        fn(args: Json) -> Result<string, string> { read_records(c, args) }
+    );
+    serve.read_only_tool(
+        p,
+        "describe_group",
+        "A consumer group: its members and their partitions, what it has committed, and its lag per partition.",
+        GROUP_SCHEMA,
+        fn(args: Json) -> Result<string, string> { describe_group(c, args) }
+    );
+    serve.tool(
+        p,
+        "produce",
+        "Appends records to a topic and says where each one landed. A log is append-only: this cannot be undone.",
+        PRODUCE_SCHEMA,
+        fn(args: Json) -> Result<string, string> { produce(c, args) }
+    );
+    p
+}
